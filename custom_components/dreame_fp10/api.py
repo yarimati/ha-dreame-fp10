@@ -7,8 +7,12 @@ reverse-engineering work this is based on.
 """
 import hashlib
 import logging
-import requests
+import math
 import time
+from email.utils import parsedate_to_datetime
+from threading import Lock
+
+import requests
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +30,8 @@ DREAME_RLC = "1c80b3787b2266776bcdc481f37d8fa42ba10a30af81a6df-1"
 # element on all urllib3 versions (a slow handshake is merely LABELED
 # "Read timed out"), so connect is the element that must be generous.
 TIMEOUT = (25, 25)
+DEFAULT_RATE_LIMIT_DELAY = 60
+LOGIN_COOLDOWN = 60
 
 # === MiOT Property Map for dreame.airp.u2513 (Dreame FP10) ===
 # Confirmed by a live read-only get_properties sweep (siid 1-12, piid 1-20)
@@ -43,7 +49,7 @@ PROP_POWER = {"siid": 2, "piid": 1}         # int: 1=on, 2=standby/off
 PROP_MODE = {"siid": 2, "piid": 3}          # int: 0=Smart, 2=Sleep, 3=Customize, 4=Pet (all verified live)
 PROP_FAN_SPEED = {"siid": 2, "piid": 4}     # int: 1-10 fan speed level (8 observed live; app has 10 steps)
 
-# siid 3: Environment Sensors — differs from AP10: piids 2-10 don't exist on FP10
+# siid 3: Environment Sensors (2, 3 and 9 verified on FP10 firmware 1.9.3_2072)
 PROP_TEMPERATURE = {"siid": 3, "piid": 3}
 PROP_HUMIDITY = {"siid": 3, "piid": 2}
 PROP_TVOC = {"siid": 3, "piid": 9}
@@ -75,6 +81,10 @@ POLL_BATCHES = [
     [PROP_FILTER_LIFE, PROP_FILTER_DAYS_LEFT, PROP_FILTER_USED],
     [PROP_DEVICE_LOCATION, PROP_CHILD_LOCK, PROP_LIGHT_BRIGHTNESS, PROP_LIGHT_BREATHING, PROP_KEYPRESS_TONE, PROP_TIMER],
 ]
+ENVIRONMENT_PROPERTIES = {
+    (prop["siid"], prop["piid"])
+    for prop in (PROP_AQ_LEVEL, PROP_PM25, PROP_TEMPERATURE, PROP_HUMIDITY, PROP_TVOC)
+}
 
 # Mode enum — the FP10 app shows 4 modes: Smart, Sleep, Customize, Pet.
 # Values follow the AP10 enum (0=AI, 1=Strong, 2=Sleep, 3=Custom, 4=Pet)
@@ -94,6 +104,10 @@ TIMER_MAX_HOURS = 12
 ACTION_TOGGLE_POWER = {"siid": 2, "aiid": 3}
 
 
+class DreameCloudUnavailable(Exception):
+    """The cloud cannot accept more requests due to authentication or rate limiting."""
+
+
 class DreameCloudAPI:
     """Client for the Dreame Cloud API."""
 
@@ -102,12 +116,14 @@ class DreameCloudAPI:
         self._password = password
         self._country = country
         self._session = requests.Session()
+        self._command_lock = Lock()
         self._access_token = None
         self._refresh_token = None
         self._uid = None
         self._tenant_id = DREAME_TENANT_ID
-        self._token_expire = None
+        self._token_expire = 0.0
         self._login_cooldown_until = 0.0
+        self._rate_limited_until = 0.0
 
     @property
     def api_url(self) -> str:
@@ -117,14 +133,72 @@ class DreameCloudAPI:
     def logged_in(self) -> bool:
         return self._access_token is not None
 
+    def _check_rate_limit(self) -> None:
+        remaining = self._rate_limited_until - time.monotonic()
+        if remaining > 0:
+            _LOGGER.debug("Cloud requests deferred for %.1fs after HTTP 429", remaining)
+            raise DreameCloudUnavailable("rate limited")
+
+    def _post(self, operation: str, url: str, **kwargs) -> requests.Response:
+        self._check_rate_limit()
+        started = time.monotonic()
+        # Exception messages and response bodies may contain account data.
+        try:
+            response = self._session.post(url, timeout=TIMEOUT, **kwargs)
+        except requests.RequestException as err:
+            _LOGGER.debug("%s failed after %.2fs (%s)", operation, time.monotonic() - started, type(err).__name__)
+            raise
+        _LOGGER.debug("%s returned HTTP %s after %.2fs", operation, response.status_code, time.monotonic() - started)
+        if response.status_code == 429:
+            delay = DEFAULT_RATE_LIMIT_DELAY
+            if retry_after := response.headers.get("Retry-After"):
+                try:
+                    delay = max(0, float(int(retry_after)))
+                except (ValueError, OverflowError):
+                    try:
+                        delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+                    except (ValueError, OverflowError):
+                        pass
+            self._rate_limited_until = time.monotonic() + delay
+            _LOGGER.debug("Cloud rate limited requests for %.1fs", delay)
+            raise DreameCloudUnavailable("HTTP 429")
+        return response
+
+    def _accept_token(self, result, *, refresh: bool = False) -> bool:
+        if not isinstance(result, dict) or not isinstance(token := result.get("access_token"), str) or not token:
+            return False
+        try:
+            expires_in = float(result.get("expires_in", 3600))
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.debug("Cloud authentication response had invalid token expiry")
+            return False
+        if not math.isfinite(expires_in) or expires_in <= 0:
+            _LOGGER.debug("Cloud authentication response had invalid token expiry")
+            return False
+        self._access_token = token
+        self._refresh_token = result.get("refresh_token", self._refresh_token if refresh else None)
+        self._uid = result.get("uid", self._uid if refresh else None)
+        self._tenant_id = result.get("tenant_id", self._tenant_id if refresh else DREAME_TENANT_ID)
+        self._token_expire = time.monotonic() + expires_in - min(120, expires_in / 2)
+        self._login_cooldown_until = 0.0
+        return True
+
     def login(self) -> bool:
         # Cooldown bounds executor blocking during outages: without it every
         # 30s poll would re-run the full 3-attempt login against a dead cloud.
-        if time.time() < self._login_cooldown_until:
+        if time.monotonic() < self._login_cooldown_until:
+            _LOGGER.debug("Cloud login is in cooldown")
             return False
         url = f"{self.api_url}/dreame-auth/oauth/token"
         pw_hash = hashlib.md5((self._password + DREAME_SALT).encode("utf-8")).hexdigest()
-        data = f"platform=IOS&scope=all&grant_type=password&username={self._username}&password={pw_hash}&type=account"
+        data = {
+            "platform": "IOS",
+            "scope": "all",
+            "grant_type": "password",
+            "username": self._username,
+            "password": pw_hash,
+            "type": "account",
+        }
         headers = {
             "User-Agent": DREAME_USER_AGENT, "Authorization": DREAME_AUTH_BASIC,
             "Tenant-Id": DREAME_TENANT_ID, "Content-Type": "application/x-www-form-urlencoded", "Accept": "*/*",
@@ -138,56 +212,55 @@ class DreameCloudAPI:
             if attempt:
                 time.sleep(attempt * 2)
             try:
-                response = self._session.post(url, headers=headers, data=data, timeout=TIMEOUT)
-            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as ex:
-                _LOGGER.warning("Login attempt %s/3 failed: %s", attempt + 1, ex)
+                response = self._post(f"Login attempt {attempt + 1}/3", url, headers=headers, data=data)
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
                 continue
-            except requests.RequestException as ex:
-                _LOGGER.error("Login error: %s", ex)
+            except (requests.RequestException, DreameCloudUnavailable):
                 break
             if response.status_code == 200:
                 try:
                     result = response.json()
                 except ValueError:
-                    _LOGGER.error("Login failed: non-JSON response: %s", response.text[:200])
+                    _LOGGER.debug("Cloud login returned invalid JSON")
                     break
-                if "access_token" in result:
-                    self._access_token = result["access_token"]
-                    self._refresh_token = result.get("refresh_token")
-                    self._uid = result.get("uid")
-                    self._tenant_id = result.get("tenant_id", DREAME_TENANT_ID)
-                    self._token_expire = time.time() + result.get("expires_in", 3600) - 120
-                    self._login_cooldown_until = 0.0
+                if self._accept_token(result):
                     return True
-                _LOGGER.error("Login failed: %s", result)
-            else:
-                _LOGGER.error("Login failed (HTTP %s): %s", response.status_code, response.text)
+                _LOGGER.debug("Cloud login response did not contain usable authentication data")
             break
-        self._login_cooldown_until = time.time() + 60
+        self._login_cooldown_until = time.monotonic() + LOGIN_COOLDOWN
         return False
 
-    def _refresh_login(self) -> bool:
-        if self._refresh_token and self._token_expire and time.time() > self._token_expire:
-            if time.time() < self._login_cooldown_until:
-                return False
-            url = f"{self.api_url}/dreame-auth/oauth/token"
-            data = f"platform=IOS&scope=all&grant_type=refresh_token&refresh_token={self._refresh_token}"
-            headers = {"User-Agent": DREAME_USER_AGENT, "Authorization": DREAME_AUTH_BASIC,
-                       "Tenant-Id": self._tenant_id, "Content-Type": "application/x-www-form-urlencoded",
-                       "Dreame-Rlc": DREAME_RLC}
-            try:
-                r = self._session.post(url, headers=headers, data=data, timeout=TIMEOUT)
-                if r.status_code == 200:
-                    result = r.json()
-                    if "access_token" in result:
-                        self._access_token = result["access_token"]
-                        self._refresh_token = result.get("refresh_token", self._refresh_token)
-                        self._token_expire = time.time() + result.get("expires_in", 3600) - 120
-                        return True
-            except (requests.RequestException, ValueError) as ex:
-                _LOGGER.warning("Token refresh failed: %s", ex)
+    def _refresh_login(self, *, force: bool = False) -> bool:
+        self._check_rate_limit()
+        now = time.monotonic()
+        if self.logged_in and not force and now < self._token_expire:
+            return True
+        if now < self._login_cooldown_until:
+            _LOGGER.debug("Cloud authentication is in cooldown")
+            return False
+        if not self._refresh_token:
             return self.login()
-        return True
+        url = f"{self.api_url}/dreame-auth/oauth/token"
+        data = {
+            "platform": "IOS",
+            "scope": "all",
+            "grant_type": "refresh_token",
+            "refresh_token": self._refresh_token,
+        }
+        headers = {"User-Agent": DREAME_USER_AGENT, "Authorization": DREAME_AUTH_BASIC,
+                   "Tenant-Id": self._tenant_id, "Content-Type": "application/x-www-form-urlencoded",
+                   "Dreame-Rlc": DREAME_RLC}
+        try:
+            response = self._post("Token refresh", url, headers=headers, data=data)
+            if response.status_code == 200 and self._accept_token(response.json(), refresh=True):
+                return True
+            if response.status_code in (200, 400, 401, 403):
+                _LOGGER.debug("Cloud refresh did not issue a token, trying login")
+                return self.login()
+        except (requests.RequestException, ValueError):
+            _LOGGER.debug("Cloud token refresh failed")
+        self._login_cooldown_until = time.monotonic() + LOGIN_COOLDOWN
+        return False
 
     def _auth_headers(self) -> dict:
         return {"User-Agent": DREAME_USER_AGENT, "Authorization": DREAME_AUTH_BASIC,
@@ -195,17 +268,17 @@ class DreameCloudAPI:
                 "Content-Type": "application/json", "Accept": "*/*"}
 
     def get_devices(self) -> list | None:
-        if not self._refresh_login():
-            return None
         url = f"{self.api_url}/dreame-user-iot/iotuserbind/device/listV2"
         try:
-            r = self._session.post(url, headers=self._auth_headers(), json={}, timeout=TIMEOUT)
+            if not self._refresh_login():
+                return None
+            r = self._post("Device discovery", url, headers=self._auth_headers(), json={})
             if r.status_code == 200:
                 result = r.json()
-                if result.get("code") == 0 and "data" in result:
+                if isinstance(result, dict) and result.get("code") == 0 and "data" in result:
                     return result["data"]["page"]["records"]
-        except (requests.RequestException, ValueError, KeyError, TypeError) as ex:
-            _LOGGER.error("Failed to get devices: %s", ex)
+        except (requests.RequestException, ValueError, KeyError, TypeError, DreameCloudUnavailable):
+            _LOGGER.debug("Cloud device discovery failed")
         return None
 
     def get_purifiers(self) -> list:
@@ -214,15 +287,26 @@ class DreameCloudAPI:
             return []
         return [d for d in devices if ".airp." in d.get("model", "")]
 
-    def send_command(self, did: str, method: str, params, host: str = None, retries: int = 0, _reauth: bool = False):
+    def send_command(self, did: str, method: str, params, host: str | None = None, retries: int = 0):
         """Send a command to the device.
 
         retries only applies to transport failures and must stay 0 for writes:
         a timed-out set_properties/action may still have executed server-side
         (retrying the power-toggle action could double-toggle the device).
         """
-        if not self._refresh_login():
-            return None
+        # Commands and polling share the session, tokens and rate-limit state.
+        with self._command_lock:
+            try:
+                if not self._refresh_login():
+                    raise DreameCloudUnavailable("authentication unavailable")
+                return self._send_command(did, method, params, host, retries)
+            except (DreameCloudUnavailable, requests.RequestException):
+                if method == "get_properties":
+                    raise
+                _LOGGER.debug("%s failed before a result was received", method)
+                return None
+
+    def _send_command(self, did, method, params, host, retries, *, reauthenticated=False):
         host_prefix = f"-{host.split('.')[0]}" if host else ""
         url = f"{self.api_url}/dreame-iot-com{host_prefix}/device/sendCommand"
         payload = {"did": str(did), "id": 1, "data": {"did": str(did), "id": 1, "method": method, "params": params}}
@@ -230,45 +314,94 @@ class DreameCloudAPI:
             if attempt:
                 time.sleep(2)
             try:
-                r = self._session.post(url, headers=self._auth_headers(), json=payload, timeout=TIMEOUT)
-                if r.status_code == 200:
-                    result = r.json()
-                    if result.get("code") == 0:
-                        if result.get("data") and "result" in result["data"]:
-                            return result["data"]["result"]
-                        if result.get("success"):
-                            return {"code": 0}
-                    return None
-                if r.status_code == 401 and not _reauth:
-                    if self.login():
-                        return self.send_command(did, method, params, host, retries=retries, _reauth=True)
-                    return None
-                _LOGGER.error("Command failed (HTTP %s): %s", r.status_code, r.text[:200])
+                response = self._post(
+                    f"{method} attempt {attempt + 1}/{retries + 1}", url,
+                    headers=self._auth_headers(), json=payload,
+                )
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
+                if attempt == retries:
+                    raise
+                _LOGGER.debug("%s transport failure, retrying in 2s", method)
+                continue
+            except requests.RequestException:
                 return None
-            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as ex:
-                if attempt < retries:
-                    _LOGGER.debug("Command transport error, retrying: %s", ex)
-                    continue
-                _LOGGER.error("Command failed: %s", ex)
-            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as ex:
-                _LOGGER.error("Command failed: %s", ex)
+            if response.status_code == 401:
+                self._access_token = None
+                if not reauthenticated:
+                    _LOGGER.debug("%s was rejected with HTTP 401, refreshing authentication", method)
+                    if self._refresh_login(force=True):
+                        return self._send_command(
+                            did, method, params, host, retries - attempt, reauthenticated=True
+                        )
+                self._login_cooldown_until = time.monotonic() + LOGIN_COOLDOWN
+                raise DreameCloudUnavailable("authentication rejected")
+            if response.status_code != 200:
                 return None
+            try:
+                result = response.json()
+            except ValueError:
+                _LOGGER.debug("%s returned invalid JSON", method)
+                return None
+            if not isinstance(result, dict):
+                _LOGGER.debug("%s returned an invalid response envelope", method)
+                return None
+            code = result.get("code")
+            if code == 0:
+                data = result.get("data")
+                if isinstance(data, dict) and "result" in data:
+                    return data["result"]
+                if result.get("success"):
+                    return {"code": 0}
+            _LOGGER.debug("%s returned no command result (code %s)", method, code if type(code) is int else "invalid")
+            return None
         return None
 
-    def get_properties(self, did: str, properties: list, host: str = None) -> dict:
+    def get_properties(self, did: str, properties: list, host: str | None = None, *, retries: int = 1) -> dict:
         params = [{"did": str(did), "siid": p["siid"], "piid": p["piid"]} for p in properties]
-        # Reads are idempotent — safe to retry once on transport failure
-        result = self.send_command(did, "get_properties", params, host, retries=1)
+        requested = {(p["siid"], p["piid"]) for p in params}
+        _LOGGER.debug("Requesting properties %s", sorted(requested))
+        # Reads are idempotent and can be retried after a transport failure.
+        result = self.send_command(did, "get_properties", params, host, retries=retries)
         values = {}
-        if result and isinstance(result, list):
+        returned = set()
+        if isinstance(result, list):
             for prop in result:
-                # The cloud occasionally returns code 0 with a null value for a
-                # single poll; treat those as missing so they can't wipe state.
-                if prop.get("code", -1) == 0 and prop.get("value") is not None:
-                    values[(prop["siid"], prop["piid"])] = prop.get("value")
+                if not isinstance(prop, dict) or type(prop.get("siid")) is not int or type(prop.get("piid")) is not int:
+                    _LOGGER.debug("Ignoring property response row with invalid SIID/PIID")
+                    continue
+                key = (prop["siid"], prop["piid"])
+                returned.add(key)
+                if key not in requested:
+                    continue
+                code = prop.get("code")
+                if type(code) is not int or code != 0:
+                    _LOGGER.debug("Property %s failed (code %s)", key, code if type(code) is int else "invalid")
+                    continue
+                value = prop.get("value")
+                if value is None:
+                    _LOGGER.debug("Property %s returned no value", key)
+                    continue
+                if key in ENVIRONMENT_PROPERTIES:
+                    # Preserve numeric readings and accept numeric strings without logging raw response data.
+                    try:
+                        if isinstance(value, str):
+                            value = float(value)
+                        valid = type(value) in (int, float) and math.isfinite(value)
+                    except (ValueError, OverflowError):
+                        valid = False
+                    if not valid:
+                        _LOGGER.debug("Environmental property %s returned an invalid measurement", key)
+                        continue
+                values[key] = value
+        else:
+            _LOGGER.debug("Property request returned no property list")
+        _LOGGER.debug(
+            "Returned properties %s, omitted %s, no usable value for %s",
+            sorted(returned), sorted(requested - returned), sorted((requested & returned) - values.keys()),
+        )
         return values
 
-    def set_property(self, did: str, siid: int, piid: int, value, host: str = None) -> bool:
+    def set_property(self, did: str, siid: int, piid: int, value, host: str | None = None) -> bool:
         result = self.send_command(did, "set_properties", [{"did": str(did), "siid": siid, "piid": piid, "value": value}], host)
         if result and isinstance(result, list) and len(result) > 0:
             return result[0].get("code", -1) == 0
@@ -276,7 +409,7 @@ class DreameCloudAPI:
             return result.get("code", -1) == 0
         return False
 
-    def call_action(self, did: str, siid: int, aiid: int, params: list = None, host: str = None) -> bool:
+    def call_action(self, did: str, siid: int, aiid: int, params: list | None = None, host: str | None = None) -> bool:
         result = self.send_command(did, "action", {"did": str(did), "siid": siid, "aiid": aiid, "in": params or []}, host)
         if result:
             return result.get("code", -1) == 0 if isinstance(result, dict) else True
@@ -286,8 +419,9 @@ class DreameCloudAPI:
 class DreameAirPurifier:
     """Represents a single Dreame Air Purifier device."""
 
-    def __init__(self, api: DreameCloudAPI, device_info: dict):
+    def __init__(self, api: DreameCloudAPI, device_info: dict, device_number: int = 1):
         self._api = api
+        self.device_number = device_number  # Log context without a name or account/device ID.
         self._did = str(device_info["did"])
         self._host = device_info.get("bindDomain")
         self._model = device_info.get("model", "unknown")
@@ -299,11 +433,8 @@ class DreameAirPurifier:
         self._light_brightness = None
         self._light_breathing = None
         self._keypress_tone = False
-        self._temperature = None
-        self._humidity = None
-        self._tvoc = None
-        self._pm25 = 0
-        self._aq_level = 0
+        self._environment_readings: dict[tuple[int, int], tuple[int | float, float]] = {}
+        self._available_environment_properties: set[tuple[int, int]] = set()
         self._firmware_version = None
         self._serial_number = None
         self._filter_life = 100
@@ -351,15 +482,15 @@ class DreameAirPurifier:
     @property
     def keypress_tone(self): return self._keypress_tone
     @property
-    def temperature(self): return self._temperature
+    def temperature(self): return self._environment_value(PROP_TEMPERATURE)
     @property
-    def humidity(self): return self._humidity
+    def humidity(self): return self._environment_value(PROP_HUMIDITY)
     @property
-    def tvoc(self): return self._tvoc
+    def tvoc(self): return self._environment_value(PROP_TVOC)
     @property
-    def pm25(self): return self._pm25
+    def pm25(self): return self._environment_value(PROP_PM25)
     @property
-    def air_quality_level(self): return self._aq_level
+    def air_quality_level(self): return self._environment_value(PROP_AQ_LEVEL)
     @property
     def firmware_version(self): return self._firmware_version
     @property
@@ -381,33 +512,95 @@ class DreameAirPurifier:
         """True if the device has ever reported this property (used to gate unverified FP10 entities)."""
         return (siid, piid) in self._seen_props
 
+    def _environment_value(self, prop: dict[str, int]) -> int | float | None:
+        key = (prop["siid"], prop["piid"])
+        if key in self._available_environment_properties:
+            return self._environment_readings[key][0]
+        return None
+
+    def environment_property_available(self, prop: dict[str, int]) -> bool:
+        return (prop["siid"], prop["piid"]) in self._available_environment_properties
+
+    def _update_environment(self, readings: dict[tuple[int, int], tuple[int | float, float]], now: float) -> None:
+        for key in sorted(ENVIRONMENT_PROPERTIES):
+            previous = self._environment_readings.get(key)
+            if key in readings:
+                value, received_at = readings[key]
+                _LOGGER.debug(
+                    "Purifier %s environmental property %s received %s (%s, %.2fs before poll completion)",
+                    self.device_number, key, value,
+                    "unchanged" if previous and previous[0] == value else "new value",
+                    now - received_at,
+                )
+            elif previous is not None:
+                value, received_at = previous
+                _LOGGER.debug(
+                    "Purifier %s environmental property %s missing. Cached value %s retained internally (age %.1fs)",
+                    self.device_number, key, value, now - received_at,
+                )
+            else:
+                _LOGGER.debug("Purifier %s environmental property %s missing with no cached value", self.device_number, key)
+        self._environment_readings.update(readings)
+        self._available_environment_properties = set(readings)
+
     def update(self) -> bool:
+        started = time.monotonic()
+        _LOGGER.debug("Purifier %s poll started", self.device_number)
         all_values = {}
-        for batch in POLL_BATCHES:
-            values = self._api.get_properties(self._did, batch, self._host)
-            if not values:
-                # Every batch contains at least one property confirmed live on
-                # the FP10, so an empty result means the cloud or device is
-                # unreachable — skip the remaining batches to bound executor
-                # blocking during outages.
+        readings = {}
+        transport_failed = False
+        connection_failed = False
+        stop_reason = None
+        for index, batch in enumerate(POLL_BATCHES):
+            try:
+                # Across consecutive transport failures, retry only the first
+                # batch. Read timeouts can still be specific to a property.
+                values = self._api.get_properties(self._did, batch, self._host, retries=0 if transport_failed else 1)
+            except DreameCloudUnavailable as err:
+                stop_reason = str(err)
                 break
+            except requests.RequestException as err:
+                _LOGGER.debug(
+                    "Purifier %s batch %s transport failure (%s)", self.device_number, index + 1, type(err).__name__,
+                )
+                failed_to_connect = isinstance(err, requests.ConnectionError)
+                if failed_to_connect and connection_failed:
+                    stop_reason = "consecutive connection failures"
+                    break
+                connection_failed = failed_to_connect
+                transport_failed = True
+                continue
+            transport_failed = False
+            connection_failed = False
+            retrieved_at = time.monotonic()
+            for key in ENVIRONMENT_PROPERTIES & values.keys():
+                readings[key] = (values[key], retrieved_at)
             all_values.update(values)
-        if not all_values:
-            self._available = False
+        if stop_reason:
+            skipped = [(prop["siid"], prop["piid"]) for batch in POLL_BATCHES[index + 1:] for prop in batch]
+            _LOGGER.debug(
+                "Purifier %s stopped after batch %s (%s) and skipped properties %s",
+                self.device_number, index + 1, stop_reason, skipped,
+            )
+        finished = time.monotonic()
+        self._update_environment(readings, finished)
+        expected = sum(len(batch) for batch in POLL_BATCHES)
+        outcome = "complete failure" if not all_values else "partial success" if len(all_values) < expected else "success"
+        _LOGGER.debug(
+            "Purifier %s poll completed in %.2fs (%s, %s/%s properties)",
+            self.device_number, finished - started, outcome, len(all_values), expected,
+        )
+        self._available = bool(all_values)
+        if not self._available:
             return False
-        self._available = True
         self._seen_props.update(all_values)
-        self._power = all_values.get((2, 1), 0) == 1
+        if (2, 1) in all_values:
+            self._power = all_values[(2, 1)] == 1
         self._mode = all_values.get((2, 3), self._mode)
         self._fan_speed = all_values.get((2, 4), self._fan_speed)
         self._keypress_tone = bool(all_values.get((6, 17), self._keypress_tone))
         self._firmware_version = all_values.get((1, 4), self._firmware_version)
         self._serial_number = all_values.get((1, 5), self._serial_number)
-        self._aq_level = all_values.get((3, 11), self._aq_level)
-        self._temperature = all_values.get((3, 3), self._temperature)
-        self._humidity = all_values.get((3, 2), self._humidity)
-        self._tvoc = all_values.get((3, 9), self._tvoc)
-        self._pm25 = all_values.get((3, 12), self._pm25)
         self._filter_life = all_values.get((4, 1), self._filter_life)
         self._filter_days_left = all_values.get((4, 2), self._filter_days_left)
         self._filter_used = all_values.get((4, 3), self._filter_used)

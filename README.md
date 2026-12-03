@@ -1,6 +1,6 @@
 # Dreame FP10 Air Purifier Integration for Home Assistant
 
-Custom Home Assistant integration for the **Dreame FP10 Air Purifier** (model `dreame.airp.u2513`, the self-cleaning roller pet purifier), using the Dreame Cloud API — the same API the Dreamehome app uses.
+Custom Home Assistant integration for the **Dreame FP10 Air Purifier** (model `dreame.airp.u2513`, the self-cleaning roller pet purifier), using the Dreame Cloud API.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![HACS](https://img.shields.io/badge/HACS-custom-orange.svg)
@@ -20,7 +20,9 @@ Custom Home Assistant integration for the **Dreame FP10 Air Purifier** (model `d
 - The app's Nature/Bright presets are just brightness levels (50 / 80); pick any value in HA
 
 ### Sensors
-- **PM2.5** — real-time particulate matter (µg/m³)
+- **PM2.5** — particulate matter (µg/m³)
+- **TVOC** — total volatile organic compounds (µg/m³)
+- **Temperature** and **Humidity**
 - **Air Quality Level** — numeric air quality index from the device
 - **HEPA Filter Life / Days Left / Hours Used**
 - **Device Location**
@@ -68,11 +70,15 @@ Dreame purifiers enter a deep standby when powered off that disconnects them fro
 - **Avoid using the physical power button to turn it off** if you want remote control to keep working
 
 ### Cloud Polling
-This integration communicates via the Dreame Cloud API (same as the Dreamehome app). It polls for state updates every 30 seconds. Commands are sent through the cloud — there is no local API available for this device.
+Home Assistant schedules the next poll about 30 seconds after the current poll finishes. Property batches run in sequence, so request timeouts and retries can increase the time between completed polls. Authentication failures, HTTP 429 rate limits, and consecutive connection failures can end a poll early. Connection failures that affect only one batch and read timeouts allow later batches to proceed.
+
+Each environmental sensor becomes unavailable when its property is missing, rejected, or invalid in a completed poll. It recovers on the next poll that retrieves a valid value. Zero and unchanged readings remain valid. Missing readings leave the previous value in the integration's internal cache for diagnostics. Home Assistant shows the sensor as unavailable.
+
+The cloud property responses used here have no documented source measurement timestamp. The integration records when it received each value. Home Assistant state timestamps and repeated successful reads cannot establish when the FP10 measured that value. The Dreamehome app's telemetry path is unverified.
 
 ## Property Map
 
-Mapped by live read-only probes of a real FP10 (`dreame.airp.u2513`, firmware 2062), July 2026.
+The map comes from read-only probes of an FP10 (`dreame.airp.u2513`, firmware 2062) and app cross-checks on firmware `1.9.3_2072`.
 
 | siid | piid | Property | Values | Status |
 |------|------|----------|--------|--------|
@@ -81,6 +87,9 @@ Mapped by live read-only probes of a real FP10 (`dreame.airp.u2513`, firmware 20
 | 2 | 1 | Power | 1=on, 2=standby | live-read |
 | 2 | 3 | Mode | 0=Smart, 2=Sleep, 3=Customize, 4=Pet | **verified** — all four observed live |
 | 2 | 4 | Fan Speed | 1–10 | **verified** — level 8 observed live |
+| 3 | 2 | Humidity | % | matched the app on `1.9.3_2072` |
+| 3 | 3 | Temperature | °C | matched the app on `1.9.3_2072` |
+| 3 | 9 | TVOC | µg/m³ | matched the app on `1.9.3_2072` |
 | 3 | 11 | Air Quality Level | numeric index | plausible — read 0 with clean air |
 | 3 | 12 | PM2.5 | µg/m³ | **confirmed** — tracked the app across reads (8 → 10) |
 | 3 | 13 | PM2.5 display string | e.g. "PM2.5-10" | live-read, not polled |
@@ -98,7 +107,7 @@ Mapped by live read-only probes of a real FP10 (`dreame.airp.u2513`, firmware 20
 | 6 | 12 | Light Breathing | 0=steady, 1=breathing | **verified read+write** |
 | 6 | 17 | Keypress Tone | 0=off, 1=on (default) | **verified read+write** |
 
-Not found on the FP10: temperature, humidity, and TVOC readings (the marketing-spec sensors) — nothing plausible responded anywhere in siid 1–12 / piid 1–20. They may only be pushed over Dreame's separate MQTT channel.
+Temperature, humidity, and TVOC were identified on firmware `1.9.3_2072`. Support for these three properties on older firmware remains unverified.
 
 **Probe caveat:** the cloud returns value `0` (success code) for many properties that don't exist — siids 8–12 read `0` for every piid. A `0` in probe output does not prove a property is real; only non-trivial values and app cross-checks do.
 
@@ -114,7 +123,24 @@ The map was produced by sweeping siid 1–12 / piid 1–20 with read-only `get_p
 - **Login fails?** Verify your credentials work in the Dreamehome app. The integration uses the same login. Note: the server requires the `Dreame-Rlc` header on all regions (already handled here; older Dreame integrations only sent it for CN and got "invalid credentials" elsewhere).
 - **Device unavailable?** Make sure the purifier is powered on (not in deep standby). Check that it shows online in the Dreamehome app.
 - **Commands not working?** Check HA logs under Developer Tools → Logs, search for `dreame_fp10`. Your FP10 may use different property ids than the mapped ones — see the [Property Map](#property-map) notes and open an issue.
-- **State not updating?** The integration polls every 30 seconds. Cloud state can sometimes lag behind physical changes.
+- **Environmental state not updating?** Enable debug logging and compare the returned properties with the values written to Home Assistant.
+
+### Environmental sensor diagnostics
+
+Add these lines to `configuration.yaml` and restart Home Assistant. If you already configure `logger`, merge the namespace into its existing `logs` map.
+
+```yaml
+logger:
+  logs:
+    custom_components.dreame_fp10: debug
+```
+
+1. Keep the FP10 online and record its firmware and server region. In Home Assistant, open **Developer Tools → States** and find the PM2.5 and TVOC sensors.
+2. Observe several completed polls. When the FP10 display or Dreamehome reading changes naturally, record the time and both readings. Compare with property `(3, 12)` for PM2.5 and `(3, 9)` for TVOC in the debug log and with their Home Assistant states.
+3. If a batch omits or rejects a property, expect that sensor to become unavailable and any other successfully retrieved sensors to keep reporting. Check that the missing sensor recovers when its next valid result arrives. On a test setup, briefly disconnecting and reconnecting the purifier can exercise complete failure and recovery.
+4. To check a manual refresh, run `homeassistant.update_entity` for one FP10 sensor in **Developer Tools → Actions**. The action requests a shared cloud poll and follows Home Assistant's refresh debouncing.
+
+The logs show whether the poll requested, received, or skipped each property. If the cloud repeatedly returns the same value and Home Assistant publishes it while the device display changes, the discrepancy is upstream of the integration's Home Assistant state write. Disable debug logging after collecting a representative sample.
 
 ## Credits
 
@@ -127,6 +153,8 @@ Releases are published as GitHub releases with semver tags. When installed throu
 ## Contributing
 
 Issues, feature requests, and PRs welcome — especially property-map observations from real FP10 units.
+
+With Home Assistant installed in a Python environment, run the mocked polling tests from the repository root with `python -m unittest discover -s tests -v`. The tests use no Dreame account or cloud connection.
 
 ## License
 

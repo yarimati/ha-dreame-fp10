@@ -31,10 +31,10 @@ class DreameFP10Fan(CoordinatorEntity, FanEntity):
         super().__init__(coordinator)
         self._purifier = purifier
         self._attr_unique_id = f"{purifier.unique_id}_fan"
-        self._attr_supported_features = (
-            FanEntityFeature.SET_SPEED | FanEntityFeature.PRESET_MODE
-            | FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF
-        )
+        self._attr_supported_features = FanEntityFeature.SET_SPEED | FanEntityFeature.PRESET_MODE
+        # Home Assistant 2024.6 exposes on/off without dedicated feature flags.
+        if hasattr(FanEntityFeature, "TURN_ON"):
+            self._attr_supported_features |= FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF
         self._attr_preset_modes = PRESET_MODES
 
     @property
